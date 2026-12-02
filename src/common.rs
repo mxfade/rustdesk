@@ -1215,11 +1215,22 @@ fn current_update_is_msi() -> bool {
     crate::platform::windows::is_msi_installed().unwrap_or(false)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(
+    not(target_os = "windows"),
+    not(any(target_os = "android", target_os = "ios"))
+))]
 fn current_update_is_msi() -> bool {
     false
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn do_check_software_update() -> hbb_common::ResultType<()> {
+    // Mobile targets do not compile the `updater` module (self-update is handled by the stores).
+    clear_software_update_url();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn do_check_software_update() -> hbb_common::ResultType<()> {
     let api_server = crate::get_api_server(
         Config::get_option("api-server"),
