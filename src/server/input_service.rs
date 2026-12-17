@@ -347,10 +347,57 @@ pub fn new_window_focus() -> GenericService {
 
 #[inline]
 fn update_last_cursor_pos(x: i32, y: i32) {
-    let mut lock = LATEST_SYS_CURSOR_POS.lock().unwrap();
-    if lock.1 .0 != x || lock.1 .1 != y {
-        (lock.0, lock.1) = (Some(Instant::now()), (x, y))
+    let previous = {
+        let mut lock = LATEST_SYS_CURSOR_POS.lock().unwrap();
+        let previous = lock.1;
+        if previous.0 != x || previous.1 != y {
+            (lock.0, lock.1) = (Some(Instant::now()), (x, y));
+            Some(previous)
+        } else {
+            None
+        }
+    };
+
+    if let Some((previous_x, previous_y)) = previous {
+        if previous_x != INVALID_CURSOR_POS
+            && previous_y != INVALID_CURSOR_POS
+            && x != INVALID_CURSOR_POS
+            && y != INVALID_CURSOR_POS
+            && is_local_mouse_move(previous_x, previous_y, x, y)
+        {
+            *LATEST_LOCAL_MOUSE_MOVE.lock().unwrap() = Some(Instant::now());
+        }
     }
+}
+
+/// Cursor polling also observes peer-injected movement. Treat a changed position as local input
+/// only when it does not match the most recent peer mouse position.
+fn is_local_mouse_move(previous_x: i32, previous_y: i32, x: i32, y: i32) -> bool {
+    let peer = *LATEST_PEER_INPUT_CURSOR.lock().unwrap();
+    let peer_age_ms = get_time().saturating_sub(peer.time);
+    if peer.time > 0
+        && peer_age_ms <= 300
+        && x.abs_diff(peer.x) < MOUSE_ACTIVE_DISTANCE as u32
+        && y.abs_diff(peer.y) < MOUSE_ACTIVE_DISTANCE as u32
+    {
+        return false;
+    }
+
+    // A cursor position can be sampled while a peer move is still being applied (notably on
+    // macOS). If the sampled cursor is moving toward that recent peer position, it is still the
+    // peer move rather than local activity.
+    if peer.time > 0 && peer_age_ms <= 100 {
+        let distance = |x: i32, y: i32| {
+            let dx = i128::from(x) - i128::from(peer.x);
+            let dy = i128::from(y) - i128::from(peer.y);
+            dx * dx + dy * dy
+        };
+        if distance(x, y) < distance(previous_x, previous_y) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
@@ -505,6 +552,7 @@ lazy_static::lazy_static! {
     static ref KEYS_DOWN: Arc<Mutex<HashMap<KeysDown, Instant>>> = Default::default();
     static ref LATEST_PEER_INPUT_CURSOR: Arc<Mutex<Input>> = Default::default();
     static ref LATEST_SYS_CURSOR_POS: Arc<Mutex<(Option<Instant>, (i32, i32))>> = Arc::new(Mutex::new((None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS))));
+    static ref LATEST_LOCAL_MOUSE_MOVE: Arc<Mutex<Option<Instant>>> = Default::default();
     // Track connections that are currently using relative mouse movement.
     // Used to disable whiteboard/cursor display for all events while in relative mode.
     static ref RELATIVE_MOUSE_CONNS: Arc<Mutex<std::collections::HashSet<i32>>> = Default::default();
@@ -632,7 +680,6 @@ pub(crate) fn clear_relative_mouse_active(conn: i32) {
 
 static EXITING: AtomicBool = AtomicBool::new(false);
 
-const MOUSE_MOVE_PROTECTION_TIMEOUT: Duration = Duration::from_millis(1_000);
 // Actual diff of (x,y) is (1,1) here. But 5 may be tolerant.
 const MOUSE_ACTIVE_DISTANCE: i32 = 5;
 
@@ -665,7 +712,7 @@ pub fn try_start_record_cursor_pos() -> Option<thread::JoinHandle<()>> {
 
     RECORD_CURSOR_POS_RUNNING.store(true, Ordering::SeqCst);
     let handle = thread::spawn(|| {
-        let interval = time::Duration::from_millis(33);
+        let interval = time::Duration::from_millis(10);
         loop {
             if !RECORD_CURSOR_POS_RUNNING.load(Ordering::SeqCst) {
                 break;
@@ -1174,76 +1221,35 @@ fn get_last_input_cursor_pos() -> (i32, i32) {
     (lock.x, lock.y)
 }
 
-// check if mouse is moved by the controlled side user to make controlled side has higher mouse priority than remote.
-fn active_mouse_(_conn: i32) -> bool {
-    true
-    /* this method is buggy (not working on macOS, making fast moving mouse event discarded here) and added latency (this is blocking way, must do in async way), so we disable it for now
-    // out of time protection
-    if LATEST_SYS_CURSOR_POS
-        .lock()
-        .unwrap()
-        .0
-        .map(|t| t.elapsed() > MOUSE_MOVE_PROTECTION_TIMEOUT)
-        .unwrap_or(true)
-    {
+// Give the physical mouse priority for the configured idle period after local movement.
+fn active_mouse_(evt: &MouseEvent) -> bool {
+    if evt.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_UP {
+        // Always process releases so a button held by the peer cannot get stuck.
         return true;
     }
 
-    // last conn input may be protected
-    if LATEST_PEER_INPUT_CURSOR.lock().unwrap().conn != conn {
-        return false;
+    const ENABLED_KEY: &str = "enable-local-mouse-priority";
+    if !hbb_common::config::option2bool(
+        ENABLED_KEY,
+        &hbb_common::config::Config::get_option(ENABLED_KEY),
+    ) {
+        return true;
     }
 
-    let in_active_dist = |a: i32, b: i32| -> bool { (a - b).abs() < MOUSE_ACTIVE_DISTANCE };
-
-    // Check if input is in valid range
-    match crate::get_cursor_pos() {
-        Some((x, y)) => {
-            let (last_in_x, last_in_y) = get_last_input_cursor_pos();
-            let mut can_active = in_active_dist(last_in_x, x) && in_active_dist(last_in_y, y);
-            // The cursor may not have been moved to last input position if system is busy now.
-            // While this is not a common case, we check it again after some time later.
-            if !can_active {
-                // 100 micros may be enough for system to move cursor.
-                // Mouse inputs on macOS are asynchronous. 1. Put in a queue to process in main thread. 2. Send event async.
-                // More reties are needed on macOS.
-                #[cfg(not(target_os = "macos"))]
-                let retries = 10;
-                #[cfg(target_os = "macos")]
-                let retries = 100;
-                #[cfg(not(target_os = "macos"))]
-                let sleep_interval: u64 = 10;
-                #[cfg(target_os = "macos")]
-                let sleep_interval: u64 = 30;
-                for _retry in 0..retries {
-                    std::thread::sleep(std::time::Duration::from_micros(sleep_interval));
-                    // Sleep here can also somehow suppress delay accumulation.
-                    if let Some((x2, y2)) = crate::get_cursor_pos() {
-                        let (last_in_x, last_in_y) = get_last_input_cursor_pos();
-                        can_active = in_active_dist(last_in_x, x2) && in_active_dist(last_in_y, y2);
-                        if can_active {
-                            break;
-                        }
-                    }
-                }
-            }
-            if !can_active {
-                let mut lock = LATEST_PEER_INPUT_CURSOR.lock().unwrap();
-                lock.x = INVALID_CURSOR_POS / 2;
-                lock.y = INVALID_CURSOR_POS / 2;
-            }
-            can_active
-        }
-        None => true,
-    }
-    */
+    let timeout_seconds = match hbb_common::config::Config::get_option("local-mouse-idle-seconds")
+        .parse::<u64>()
+        .ok()
+    {
+        Some(seconds @ (1 | 2 | 3 | 5)) => seconds,
+        _ => 2,
+    };
+    let last_local_move = *LATEST_LOCAL_MOUSE_MOVE.lock().unwrap();
+    !last_local_move
+        .map(|moved_at| moved_at.elapsed() < Duration::from_secs(timeout_seconds))
+        .unwrap_or(false)
 }
 
-pub fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) {
-    if !active_mouse_(conn) {
-        return;
-    }
-
+pub fn handle_pointer_(evt: &PointerDeviceEvent, _conn: i32) {
     if EXITING.load(Ordering::SeqCst) {
         return;
     }
@@ -1286,7 +1292,7 @@ pub fn handle_mouse_(
 }
 
 pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
-    if !active_mouse_(conn) {
+    if !active_mouse_(evt) {
         return;
     }
 

@@ -1263,6 +1263,45 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(
                 context, 'Enable keyboard/mouse', kOptionEnableKeyboard,
                 enabled: enabled, fakeValue: fakeValue),
+            _OptionCheckBox(
+              context,
+              'Prioritize local mouse',
+              kOptionEnableLocalMousePriority,
+              enabled: enabled,
+              fakeValue: fakeValue,
+              update: (_) => setState(() {}),
+              trailing: Tooltip(
+                message: translate(
+                    'Remote mouse resumes after local mouse movement stops for the selected time.'),
+                child: SizedBox(
+                  width: 126,
+                  child: ComboBox(
+                    keys: const ['1', '2', '3', '5'],
+                    values: [
+                      translate('1 second'),
+                      translate('2 seconds'),
+                      translate('3 seconds'),
+                      translate('5 seconds'),
+                    ],
+                    initialKey: (() {
+                      final value = bind.mainGetOptionSync(
+                          key: kOptionLocalMouseIdleSeconds);
+                      return const ['1', '2', '3', '5'].contains(value)
+                          ? value
+                          : '2';
+                    })(),
+                    enabled: enabled &&
+                        fakeValue == null &&
+                        mainGetBoolOptionSync(kOptionEnableLocalMousePriority),
+                    onChanged: (seconds) async {
+                      await bind.mainSetOption(
+                          key: kOptionLocalMouseIdleSeconds, value: seconds);
+                      setState(() {});
+                    },
+                  ),
+                ),
+              ),
+            ),
             if (isWindows)
               _OptionCheckBox(
                   context, 'Enable remote printer', kOptionEnableRemotePrinter,
