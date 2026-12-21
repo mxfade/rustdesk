@@ -85,7 +85,7 @@ class ServerModel with ChangeNotifier {
       _hideCm = value;
       if (desktopType == DesktopType.cm) {
         if (value) {
-          if (!hasPendingApproval) hideCmWindow();
+          if (!shouldKeepCmVisible) hideCmWindow();
         } else {
           showCmWindow();
         }
@@ -127,7 +127,7 @@ class ServerModel with ChangeNotifier {
       _hideCm = cm;
       if (desktopType == DesktopType.cm) {
         if (cm) {
-          if (!hasPendingApproval) hideCmWindow();
+          if (!shouldKeepCmVisible) hideCmWindow();
         } else {
           showCmWindow();
         }
@@ -161,6 +161,13 @@ class ServerModel with ChangeNotifier {
   bool get hasPendingApproval =>
       _approveMode != 'password' &&
       _clients.any((c) => !c.authorized && !c.disconnected);
+
+  /// Keep the CM available while it is showing a user-facing interaction.
+  bool get shouldKeepCmVisible =>
+      hasPendingApproval ||
+      parent.target?.chatModel.isShowCMSidePage == true ||
+      _clients.any(
+          (c) => !c.disconnected && (c.incomingVoiceCall || c.inVoiceCall));
 
   setVerificationMethod(String method) async {
     await bind.mainSetOption(key: kOptionVerificationMethod, value: method);
@@ -249,12 +256,9 @@ class ServerModel with ChangeNotifier {
             }
           } else {
             _zeroClientLengthCounter = 0;
-            // The option is authoritative.  Re-assert it every tick so a chat
-            // message, a newly added client or a stale visibility call cannot
-            // leave the window visible.
-            // Keep the accept prompt reachable while a click approval is
-            // pending. Once accepted, the next tick hides the window again.
-            if (hideCm && !hasPendingApproval) {
+            // Re-assert the user's preference after temporary chat, voice-call
+            // and approval UI has closed.
+            if (hideCm && !shouldKeepCmVisible) {
               hideCmWindow();
             } else {
               showCmWindow();
@@ -604,7 +608,7 @@ class ServerModel with ChangeNotifier {
       }
     }
     if (desktopType == DesktopType.cm) {
-      if (_clients.isEmpty || hideCm) {
+      if (_clients.isEmpty || (hideCm && !shouldKeepCmVisible)) {
         hideCmWindow();
       } else {
         showCmWindow();
@@ -651,7 +655,7 @@ class ServerModel with ChangeNotifier {
         tabController.remove(index_disconnected);
       }
       if (desktopType == DesktopType.cm) {
-        if (hideCm) {
+        if (hideCm && !shouldKeepCmVisible) {
           hideCmWindow();
         } else {
           showCmWindow();
@@ -853,6 +857,7 @@ class ServerModel with ChangeNotifier {
           if (isAndroid) {
             showVoiceCallDialog(client);
           } else {
+            if (desktopType == DesktopType.cm) showCmWindow();
             // Has incoming phone call, let's set the window on top.
             Future.delayed(Duration.zero, () {
               windowOnTop(null);
